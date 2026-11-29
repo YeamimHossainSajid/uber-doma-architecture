@@ -3,7 +3,7 @@ package com.uber.doma.domain_platform.audit_compliance_service.grpc;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.rpc.ErrorInfo;
-import com.uber.doma.domain_platform.audit_compliancREASON_ENTITY_NOT_FOUNDe_service.resilience.DownstreamUnavailableException;
+import com.uber.doma.domain_platform.audit_compliance_service.resilience.DownstreamUnavailableException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.grpc.Metadata;

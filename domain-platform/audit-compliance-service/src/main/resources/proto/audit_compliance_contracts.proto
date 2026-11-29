@@ -1,0 +1,202 @@
+syntax = "proto3";
+
+// Contracts for the Immutable Regulatory Audit Log & GDPR bounded context.
+//
+// Conventions used throughout this file:
+//   * Timestamps are int64 Unix epoch values in MILLISECONDS (UTC).
+//   * Coordinates are WGS-84 decimal degrees.
+//   * proto3 scalars have no null: an unset string reads as "" and an unset
+//     number or bool reads as 0 / false. REQUIRED means a sender must
+//     populate the field; where the service actively rejects a bad value,
+//     the comment says so (gRPC status INVALID_ARGUMENT). Message-typed
+//     fields have explicit presence, so "absent" is distinguishable from
+//     "default".
+//   * Identifiers are opaque strings (typically UUIDs); callers must not
+//     parse or infer meaning from them.
+package com.uber.doma.domain_platform.audit_compliance;
+
+option java_multiple_files = true;
+option java_package = "com.uber.doma.domain_platform.audit_compliance.proto";
+
+// ---------------------------------------------------------------------------
+// Audit records
+// ---------------------------------------------------------------------------
+
+// A single immutable audit log record emitted by an upstream booking,
+// identity or payment system. Once accepted, a record is never updated or
+// deleted. Two records are the same record iff their event_id values are
+// equal; all other fields are ignored for identity.
+message AuditEvent {
+  // REQUIRED. Globally unique record identifier (UUID string, e.g.
+  // "3f2b6c1e-8a0d-4e7b-9c51-2d4f6a8b0c12"). Stable across retries: after a
+  // network partition the resilient sink replays buffered events, so the
+  // same event can arrive more than once and consumers must deduplicate on
+  // this field.
+  string event_id = 1;
+
+  // REQUIRED. Identifier of the principal (rider, driver, operator or
+  // service account) that performed the action.
+  string actor_id = 2;
+
+  // REQUIRED. What happened, as a lowercase "<entity>.<past-tense-verb>"
+  // name (e.g. "booking.created", "consent.revoked"). Free-form; the
+  // service does not validate against a fixed vocabulary.
+  string action = 3;
+
+  // REQUIRED. Time the action occurred at the source system, as Unix epoch
+  // milliseconds (UTC). This is the business time of the event, not the
+  // time the audit service received it, so it can trail the receive time by
+  // any buffering/replay delay. 0 means unset.
+  int64 occurred_at_ms = 4;
+
+  // OPTIONAL. Additional key/value context for the action (e.g.
+  // "trip_id" -> "...", "ip_country" -> "DE"). Keys are case-sensitive.
+  // An absent map and an empty map are equivalent.
+  map<string, string> attributes = 5;
+
+  // OPTIONAL. Geographic origin of the action (pickup point, GPS ping,
+  // location-based permission grant). Absent when the action has no
+  // location; absent events are skipped by geo-clustered audit queries.
+  GeoCoordinate location = 6;
+}
+
+// WGS-84 latitude/longitude pair.
+message GeoCoordinate {
+  // Latitude in decimal degrees. Valid range [-90.0, 90.0]; values outside
+  // the range are rejected with INVALID_ARGUMENT. Default 0.0 is a valid
+  // coordinate (the equator), so presence is carried by the enclosing
+  // message field, not by this value.
+  double latitude = 1;
+
+  // Longitude in decimal degrees. Valid range [-180.0, 180.0]; values
+  // outside the range are rejected with INVALID_ARGUMENT. Default 0.0 is a
+  // valid coordinate (the prime meridian).
+  double longitude = 2;
+}
+
+// An Uber H3 hexagonal cell, used to cluster geo-tagged audit events.
+message H3CellAddress {
+  // Canonical 15-character lowercase hexadecimal cell index
+  // (e.g. "8928308280fffff"). The resolution is encoded in the address.
+  // This is the portable form persisted by the audit layer.
+  string address = 1;
+
+  // The same cell as H3's native 64-bit integer index. Redundant with
+  // address; provided for fast in-memory joins. 0 means unset.
+  int64 long_value = 2;
+
+  // H3 resolution of the cell, range [0, 15]. The service clusters at
+  // resolution 8 (~0.74 km² hex area, ~960 m edge, city-block scale) or
+  // resolution 9 (~0.10 km² hex area, ~460 m edge, building scale).
+  int32 resolution = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Audit queries
+// ---------------------------------------------------------------------------
+
+// Request for everything recorded about one data subject within a time
+// window. Used for regulator inquiries and GDPR subject-access requests.
+message AuditQueryRequest {
+  // REQUIRED. Identifier of the data subject (rider, driver, etc.) whose
+  // records are requested. Must not be empty or whitespace-only.
+  string subject_id = 1;
+
+  // REQUIRED. Start of the query window, as Unix epoch milliseconds (UTC).
+  // Must be <= to_ms; a request with from_ms > to_ms is rejected with
+  // INVALID_ARGUMENT. from_ms == to_ms is allowed and selects a single
+  // instant.
+  int64 from_ms = 2;
+
+  // REQUIRED. End of the query window, as Unix epoch milliseconds (UTC).
+  // Must be >= from_ms.
+  int64 to_ms = 3;
+}
+
+// Audit-trail portion of a query result, served by the audit-storage
+// backend.
+message AuditTrailResponse {
+  // Echo of AuditQueryRequest.subject_id.
+  string subject_id = 1;
+
+  // event_id values of the matching AuditEvent records. May be empty when
+  // the subject has no records in the window. Always empty when fallback is
+  // true.
+  repeated string event_ids = 2;
+
+  // True when audit storage did not answer within the scatter-gather
+  // timeout (default 2 s, property audit.scatter-gather.downstream-timeout)
+  // or returned an error, and this response is a degraded placeholder.
+  // When true, an empty event_ids means "unknown", not "no records".
+  // Default false.
+  bool fallback = 3;
+}
+
+// Regulatory-findings portion of a query result, served by the
+// regulatory-reporting backend.
+message RegulatoryReportResponse {
+  // Echo of AuditQueryRequest.subject_id.
+  string subject_id = 1;
+
+  // Identifiers of regulatory findings (compliance flags, open cases)
+  // linked to the subject within the window. May be empty. Always empty
+  // when fallback is true.
+  repeated string finding_ids = 2;
+
+  // True when regulatory reporting did not answer within the scatter-gather
+  // timeout (default 2 s) or returned an error, and this response is a
+  // degraded placeholder. Same "unknown, not empty" semantics as
+  // AuditTrailResponse.fallback. Default false.
+  bool fallback = 3;
+}
+
+// Combined result of fanning one AuditQueryRequest out to both backends in
+// parallel. Neither part is ever absent: a backend failure produces a
+// fallback part rather than failing the whole call. The result counts as
+// degraded when either part has fallback = true; callers serving regulators
+// must surface that to the user rather than report "no records".
+message AuditQueryResult {
+  // Always present. Audit-trail part; check audit_trail.fallback.
+  AuditTrailResponse audit_trail = 1;
+
+  // Always present. Regulatory-findings part; check
+  // regulatory_report.fallback.
+  RegulatoryReportResponse regulatory_report = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+//
+// Error model (all services): failures are returned as a gRPC status with a
+// google.rpc.Status detail holding a google.rpc.ErrorInfo whose domain is
+// "audit-compliance-service" and whose reason is shown in brackets.
+//   INVALID_ARGUMENT  [INVALID_ARGUMENT] request failed validation
+//   NOT_FOUND         [ENTITY_NOT_FOUND] the referenced entity does not exist
+//   UNAVAILABLE       [DOWNSTREAM_UNAVAILABLE] a downstream dependency is
+//                     down, or [CIRCUIT_OPEN] its circuit breaker is open;
+//                     safe to retry with backoff
+//   INTERNAL          [INTERNAL_ERROR] unexpected server error; details are not
+//                     exposed
+
+// Public query API of the audit-compliance-service.
+service AuditComplianceQueryService {
+  // Queries audit storage and regulatory reporting in parallel and merges
+  // the results. Backend timeouts and errors degrade to fallback parts
+  // instead of failing the call, so this RPC fails only on invalid input.
+  rpc QueryAudit (AuditQueryRequest) returns (AuditQueryResult);
+}
+
+// Downstream audit-storage backend called by AuditComplianceQueryService.
+service AuditStorageService {
+  // Returns the identifiers of the subject's audit records in the window.
+  rpc QueryAuditTrail (AuditQueryRequest) returns (AuditTrailResponse);
+}
+
+// Downstream regulatory-reporting backend called by
+// AuditComplianceQueryService.
+service RegulatoryReportService {
+  // Returns the identifiers of regulatory findings for the subject in the
+  // window.
+  rpc QueryRegulatoryReport (AuditQueryRequest) returns (RegulatoryReportResponse);
+}

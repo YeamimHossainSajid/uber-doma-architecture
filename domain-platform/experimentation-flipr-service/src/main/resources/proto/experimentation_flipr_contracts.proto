@@ -1,0 +1,267 @@
+syntax = "proto3";
+
+// Contracts for the Dynamic Feature Flags & A/B XP Distribution bounded
+// context (experimentation-flipr-service).
+//
+// Conventions used throughout this file:
+//   * Timestamps are int64 Unix epoch values in MILLISECONDS (UTC).
+//   * Durations are int64 MILLISECONDS unless the field name says otherwise.
+//   * Coordinates are WGS-84 decimal degrees.
+//   * Rollout shares are percentages in [0.0, 100.0] (NOT fractions in
+//     [0, 1] and NOT basis points). This context carries no monetary
+//     amounts, so no field here is denominated in micro-USD.
+//   * proto3 scalars have no null: an unset string reads as "" and an unset
+//     number or bool reads as 0 / false. REQUIRED means a sender must
+//     populate the field; where the service actively rejects a bad value,
+//     the comment names the validation that rejects it (gRPC status
+//     INVALID_ARGUMENT, HTTP 400 on the REST edge). Fields whose Java
+//     counterpart is a nullable boxed type are declared `optional` here so
+//     "absent" stays distinguishable from a meaningful zero.
+//   * Identifiers are opaque strings; callers must not parse or infer
+//     meaning from them. Flag keys and variant names ARE meaningful to
+//     operators but are still free-form to this service, which validates
+//     only length.
+package com.uber.doma.domain_platform.experimentation_flipr;
+
+option java_multiple_files = true;
+option java_package = "com.uber.doma.domain_platform.experimentation_flipr.proto";
+
+// ---------------------------------------------------------------------------
+// Flag evaluation
+// ---------------------------------------------------------------------------
+
+// Request to evaluate one feature flag for one entity. Mirrors the REST
+// payload accepted by POST /api/v1/experiments/evaluate
+// (EvaluateFlagRequest); the bean-validation constraints quoted below are
+// the ones actually enforced on that path.
+//
+// Evaluation is a pure function of (flag_key, entity_id) plus the flag's
+// configuration: the same pair yields the same variant on every call, which
+// is what keeps a subject in a stable experiment arm across requests.
+message EvaluateFlagRequest {
+  // REQUIRED. Operator-facing key of the flag to evaluate, e.g.
+  // "pricing.surge_v2_enabled". Length [1, 255] characters; blank,
+  // whitespace-only or longer values are rejected (@NotBlank,
+  // @Size(min = 1, max = 255)). Case-sensitive. Not validated against a
+  // registry: an unknown key is a well-formed request whose outcome
+  // depends on the configured safe default (see
+  // FlagDecision.Source.DEFAULT).
+  string flag_key = 1;
+
+  // REQUIRED. Identifier of the subject the flag is evaluated for -- a
+  // rider, driver, trip, city or service account, depending on the flag's
+  // unit of randomisation. Length [1, 128] characters (@NotBlank,
+  // @Size(min = 1, max = 128)). This is the bucketing key: it is combined
+  // with flag_key to place the subject in the rollout, so changing it
+  // re-rolls the subject's arm. Equivalent to the subjectId argument of
+  // FlagUpstream.evaluate.
+  string entity_id = 2;
+
+  // REQUIRED. Share of entities that receive the treatment arm, as a
+  // PERCENTAGE in [0.0, 100.0] -- 0.0 means fully off, 100.0 fully on,
+  // 12.5 means one eighth of subjects. Values outside the range are
+  // rejected (@Min(0), @DecimalMin("0.0"), @DecimalMax("100.0")), and
+  // omitting the field entirely is rejected (@NotNull) rather than
+  // defaulted: the Java field is a boxed Double, so null is a distinct,
+  // invalid state. Declared `optional` for exactly that reason -- an
+  // absent value must not be read as the meaningful value 0.0 (fully off).
+  optional double rollout_percentage = 3;
+
+  // OPTIONAL. Variant to serve when the flag cannot be evaluated against
+  // its live configuration. At most 64 characters (@Size(max = 64)); no
+  // other constraint, so "" and an absent value are both accepted. When
+  // absent, the REST endpoint falls back to the conventional control arm
+  // name "control". Declared `optional` because the Java field is nullable
+  // and the handler branches on null, not on emptiness.
+  optional string default_variant = 4;
+}
+
+// Outcome of an evaluation: the variant to serve plus where that value came
+// from. Mirrors the FlagDecision record.
+//
+// variant is never empty -- the record rejects a blank variant -- so a
+// consumer always has something to serve. Read `source` to learn whether
+// that something is current.
+message FlagDecision {
+  // Always present and non-blank. Name of the arm the entity is assigned
+  // to, e.g. "control", "treatment", "variant_b". Free-form and
+  // case-sensitive; this service does not validate it against the flag's
+  // declared arms.
+  string variant = 1;
+
+  // Always present. Provenance of `variant`. Any value other than UPSTREAM
+  // means the decision is degraded (FlagDecision.degraded()), i.e. it may
+  // not reflect the flag's current configuration.
+  Source source = 2;
+
+  // Where a served variant came from, in descending order of freshness.
+  enum Source {
+    // Never sent. proto3 requires a zero value; a decision always has a
+    // concrete source, so receiving this means the sender is out of date
+    // or the field was not populated.
+    SOURCE_UNSPECIFIED = 0;
+
+    // The remote Flipr store answered this call and its answer is being
+    // served. The only non-degraded source.
+    UPSTREAM = 1;
+
+    // Flipr failed and the last value it successfully returned for this
+    // exact (flag_key, entity_id) pair is being replayed. Arbitrarily
+    // stale: the cache carries no expiry, so age is bounded only by
+    // process lifetime, and it is per-process in-memory state that does
+    // not survive a restart.
+    LAST_KNOWN = 2;
+
+    // Flipr failed and no last-known value exists for the pair, so the
+    // flag's configured safe default is being served. If no safe default
+    // is configured for the key, no decision is produced at all: the call
+    // fails with INTERNAL [INTERNAL_ERROR] instead (IllegalStateException,
+    // "No safe default configured for flag ...").
+    DEFAULT = 3;
+  }
+}
+
+// Response of the evaluation endpoint, kept here so gRPC and HTTP clients
+// see the same shape.
+message EvaluateFlagResponse {
+  // Echo of EvaluateFlagRequest.flag_key.
+  string flag_key = 1;
+
+  // Echo of EvaluateFlagRequest.entity_id.
+  string entity_id = 2;
+
+  // The decision. Always present on an OK response.
+  FlagDecision decision = 3;
+
+  // Lifecycle marker emitted by the REST endpoint ("evaluated"). Advisory
+  // only -- outcome is carried by the gRPC status code or HTTP status, not
+  // by this string. Do not branch on it.
+  string status = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Spatial targeting
+// ---------------------------------------------------------------------------
+
+// WGS-84 latitude/longitude pair identifying where an experiment applies.
+message GeoCoordinate {
+  // Latitude in decimal degrees. Valid range [-90.0, 90.0]; NaN, infinite
+  // or out-of-range values are rejected with INVALID_ARGUMENT
+  // (H3SpatialQueryService checks finiteness explicitly). Default 0.0 is a
+  // valid coordinate (the equator), so presence is carried by the
+  // enclosing message field, not by this value.
+  double latitude = 1;
+
+  // Longitude in decimal degrees. Valid range [-180.0, 180.0]; NaN,
+  // infinite or out-of-range values are rejected with INVALID_ARGUMENT.
+  // Default 0.0 is a valid coordinate (the prime meridian).
+  double longitude = 2;
+
+  // H3 resolution to resolve this point at, range [0, 15] inclusive
+  // (H3SpatialQueryService.MIN_RESOLUTION / MAX_RESOLUTION); anything
+  // outside is rejected with INVALID_ARGUMENT. 0 is both the proto default
+  // and a legitimate resolution (whole-planet cells), so senders must set
+  // it deliberately. See H3CellAddress.resolution for the scales in use.
+  int32 resolution = 3;
+}
+
+// An Uber H3 hexagonal cell, used to scope a flag or experiment to a
+// geographic area.
+message H3CellAddress {
+  // Canonical lowercase hexadecimal cell index, 15 characters at the
+  // resolutions this service uses (e.g. "8928308280fffff"). The resolution
+  // is encoded in the address itself. Addresses H3 reports as invalid are
+  // rejected with INVALID_ARGUMENT.
+  string address = 1;
+
+  // H3 resolution of the cell, range [0, 15] inclusive. The service
+  // targets resolution 8 (~0.74 km^2 hex area, ~960 m edge, city-block
+  // scale) or resolution 9 (~0.10 km^2 hex area, ~460 m edge, building
+  // scale); the full range is accepted so callers can make an explicit
+  // precision trade-off. 0 is both the default and a legitimate
+  // resolution, so it is not a reliable "unset" marker -- rely on the
+  // presence of the enclosing message instead.
+  int32 resolution = 2;
+}
+
+// Request to expand one cell into the surrounding targeting area.
+message KRingRequest {
+  // REQUIRED. Cell at the centre of the ring. Must be a valid H3 address;
+  // blank or malformed values are rejected with INVALID_ARGUMENT.
+  string origin_h3 = 1;
+
+  // REQUIRED. Ring size in CELL HOPS, not metres: every cell at most this
+  // many steps from the origin is returned. Must be >= 0; negative values
+  // are rejected with INVALID_ARGUMENT. 0 is valid and selects the origin
+  // alone. The result grows quadratically -- 1 + 3 * radius * (radius + 1)
+  // cells -- so radius 1 yields 7 cells and radius 2 yields 19.
+  // Approximate ground reach is radius times the resolution's edge length
+  // (at resolution 9, ~460 m per hop).
+  int32 radius = 2;
+}
+
+// Cells covering a spatial targeting area.
+message KRingResponse {
+  // The origin cell followed by its neighbours, as returned by H3. Never
+  // empty for an accepted request: it always contains at least
+  // KRingRequest.origin_h3. Order is H3's own and is not part of this
+  // contract.
+  repeated string cell_addresses = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+//
+// Error model (all services below): failures are returned as a gRPC status
+// carrying a google.rpc.Status detail that holds a google.rpc.ErrorInfo
+// whose domain is "experimentation-flipr-service" and whose reason is shown
+// in brackets. Clients read it with StatusProto.fromThrowable(...); the
+// detail travels in the response trailers under grpc-status-details-bin.
+// The mapping is applied by GrpcExceptionTranslator.
+//   INVALID_ARGUMENT  [INVALID_ARGUMENT] a field is out of range or
+//                     malformed (IllegalArgumentException)
+//   INVALID_ARGUMENT  [CONSTRAINT_VIOLATION] bean validation rejected the
+//                     request (ConstraintViolationException); the same
+//                     constraints surface as HTTP 400 on the REST edge
+//   NOT_FOUND         [ENTITY_NOT_FOUND] the referenced entity does not
+//                     exist
+//   INTERNAL          [INTERNAL_ERROR] unexpected server error, including a
+//                     flag with no configured safe default; the
+//                     description is the generic "Internal server error"
+//                     and server details are never exposed
+// Errors raised by a service method are translated; anything passed
+// directly to StreamObserver#onError bypasses the translator and reaches
+// the client unmapped.
+
+// Public evaluation API of the experimentation-flipr-service.
+service ExperimentationFliprService {
+  // Evaluates one flag for one entity. Degrades rather than fails when the
+  // remote Flipr store is unavailable: the response carries a LAST_KNOWN
+  // or DEFAULT decision (see FlagDecision.Source), so an OK response does
+  // not imply a fresh one. Fails only on invalid input, or with INTERNAL
+  // when the flag has no safe default to fall back to. Callers on the
+  // booking critical path should treat a degraded decision as servable
+  // rather than retry for a fresh one.
+  rpc EvaluateFlag (EvaluateFlagRequest) returns (EvaluateFlagResponse);
+}
+
+// Spatial helper API used to scope experiments geographically.
+service ExperimentationSpatialService {
+  // Returns the canonical H3 cell containing the supplied point at
+  // GeoCoordinate.resolution.
+  rpc GeoToH3Cell (GeoCoordinate) returns (H3CellAddress);
+
+  // Returns the origin cell and every cell within radius hops of it.
+  rpc ExpandKRing (KRingRequest) returns (KRingResponse);
+}
+
+// Boundary to the remote feature-flag store, modelled on the FlagUpstream
+// port. Implemented by Flipr, not by this service.
+service FlagUpstreamService {
+  // Returns the live variant for the (flag_key, entity_id) pair. Any
+  // failure or timeout here is what triggers the LAST_KNOWN / DEFAULT
+  // degradation above; a blank variant is treated as a failure, not as an
+  // answer.
+  rpc Evaluate (EvaluateFlagRequest) returns (FlagDecision);
+}

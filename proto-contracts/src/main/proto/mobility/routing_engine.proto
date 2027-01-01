@@ -1,0 +1,127 @@
+syntax = "proto3";
+
+package uber.mobility;
+
+option java_multiple_files = true;
+option java_package = "com.uber.doma.proto.mobility";
+
+// ============================================================
+// Gurafu Street Graph Navigation & Route Calculation
+// routing-engine-service
+// ============================================================
+//
+// Conventions:
+// - Coordinates: WGS-84 decimal degrees.
+// - Latitude: [-90.0, 90.0].
+// - Longitude: [-180.0, 180.0].
+// - Distance: double, measured in meters.
+// - Duration: int32, measured in whole seconds.
+// - Node IDs: opaque int64 values. Do not parse or renumber.
+// - Monetary amounts: not applicable.
+// - Proto3 scalars have no null values. Unset fields return
+//   their default values (0 for numbers, "" for strings).
+// - REQUIRED indicates that the sender must populate a field.
+//   Invalid values may result in INVALID_ARGUMENT / HTTP 400.
+//
+// ============================================================
+// REQUEST
+// ============================================================
+
+// Request to calculate a route between two WGS-84 coordinates.
+// Mirrors ComputeRouteRequestDto.
+message ComputeRouteRequest {
+
+  // Required: Origin latitude in decimal degrees.
+  // Valid range: [-90.0, 90.0].
+  // Rejects null, NaN, infinite, or out-of-range values.
+  // 0.0 is a valid coordinate.
+  double origin_lat = 1;
+
+  // Required: Origin longitude in decimal degrees.
+  // Valid range: [-180.0, 180.0].
+  // Rejects null, NaN, infinite, or out-of-range values.
+  double origin_lng = 2;
+
+  // Required: Destination latitude in decimal degrees.
+  // Valid range: [-90.0, 90.0].
+  // Rejects null, NaN, infinite, or out-of-range values.
+  double dest_lat = 3;
+
+  // Required: Destination longitude in decimal degrees.
+  // Valid range: [-180.0, 180.0].
+  // Rejects null, NaN, infinite, or out-of-range values.
+  double dest_lng = 4;
+}
+
+// ============================================================
+// RESPONSE
+// ============================================================
+
+// Result of a route calculation.
+// Mirrors ContractionHierarchiesRouter.RouteResult.
+message ComputeRouteResponse {
+
+  // Resolved origin street-graph node ID.
+  // Opaque identifier; no unit.
+  int64 origin_node_id = 1;
+
+  // Resolved destination street-graph node ID.
+  // Opaque identifier; no unit.
+  int64 destination_node_id = 2;
+
+  // Total route distance along the street graph.
+  // Unit: meters. Always >= 0.
+  double distance_meters = 3;
+
+  // Estimated travel duration.
+  // Unit: whole seconds. Always >= 0.
+  int32 eta_seconds = 4;
+}
+
+// ============================================================
+// STREET GRAPH NODE
+// ============================================================
+
+// A vertex in the Gurafu contraction-hierarchy street graph.
+// Used for graph diagnostics and health reporting.
+// Mirrors the StreetNode record.
+message StreetNode {
+
+  // Opaque graph-vertex identifier.
+  // Do not parse or renumber across graph builds.
+  int64 node_id = 1;
+
+  // Node latitude in WGS-84 decimal degrees.
+  // Valid range: [-90.0, 90.0].
+  double latitude = 2;
+
+  // Node longitude in WGS-84 decimal degrees.
+  // Valid range: [-180.0, 180.0].
+  double longitude = 3;
+
+  // Contraction-hierarchy level of the node.
+  // Dimensionless integer. Higher ranks are nearer the shortcut overlay.
+  int32 hierarchy_rank = 4;
+}
+
+// ============================================================
+// ROUTING SERVICE
+// ============================================================
+
+// Public routing API of routing-engine-service.
+service RoutingEngineService {
+
+  // Calculates a route between an origin and destination.
+  //
+  // Returns:
+  // - Resolved origin and destination graph node IDs.
+  // - Route distance in meters.
+  // - Estimated travel time in seconds.
+  //
+  // Invalid input results in INVALID_ARGUMENT.
+  rpc ComputeRoute(
+      ComputeRouteRequest
+  ) returns (
+      ComputeRouteResponse
+  );
+}
